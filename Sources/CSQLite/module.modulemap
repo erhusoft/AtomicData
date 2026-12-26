@@ -1,0 +1,4 @@
+module CSQLite [system] {
+    header "include/CSQLite.h"
+    export *
+}

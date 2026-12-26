@@ -1,0 +1,15 @@
+.build/
+.swiftpm/
+Package.resolved
+*.log
+.DS_Store
+.vscode/
+.github/
+Docs/
+Documentation/
+Scripts/
+PLAN.md
+README.md
+README.es.md
+LICENSE
+NOTICE
