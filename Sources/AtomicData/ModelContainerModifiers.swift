@@ -34,11 +34,19 @@ private func makeModifierContainer(
     isUndoEnabled: Bool,
     onSetup: @escaping (Result<ModelContainer, Error>) -> Void
 ) -> ModelContainer? {
-    _ = isUndoEnabled
     let config = ModelConfiguration(isStoredInMemoryOnly: inMemory)
     do {
         let container = try ModelContainer(for: Schema(modelTypes), configurations: [config])
         container._mainContext.autosaveEnabled = isAutosaveEnabled
+        if isUndoEnabled {
+            #if canImport(Darwin)
+            container._mainContext.undoManager = UndoManager()
+            #else
+            MainActor.assumeIsolated {
+                container._mainContext.undoManager = UndoManager()
+            }
+            #endif
+        }
         onSetup(.success(container))
         return container
     } catch {

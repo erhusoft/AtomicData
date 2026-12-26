@@ -117,6 +117,9 @@ final class ParitySourceCompatibilityTests: XCTestCase {
             XCTAssertEqual(ids.count, 1)
             let resolved = ctx.model(for: ids[0]) as? ParityNote
             XCTAssertEqual(resolved?.slug, "n1")
+
+            let history = try ctx.fetchHistory(HistoryDescriptor<DefaultHistoryTransaction>())
+            XCTAssertFalse(history.isEmpty)
         }
     }
 }

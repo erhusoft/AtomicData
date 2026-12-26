@@ -53,6 +53,7 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
     private var edited = Set<ObjectIdentifier>()
     private var processingScheduled = false
     private var transactionInProgress = false
+    private var isApplyingUndo = false
     private var queryAnimation: Animation?
 
     final class Entry {
@@ -62,9 +63,11 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         var row: Int64?
         var deleted = false
         var relationshipSnapshot: [String: [ObjectIdentifier]] = [:]
+        var manyToManySnapshot: [String: [Int64]] = [:]
         var foreignKeys: [String: Int64?] = [:]
         weak var context: ModelContext?
         var snapshot: [SQLValue]
+        var lastUndoValues: [SQLValue]
 
         init(model: AnyObject, table: String, schema: ModelSchema, row: Int64?, context: ModelContext?) {
             self.model = model
@@ -73,15 +76,22 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             self.row = row
             self.context = context
             self.snapshot = []
-            self.snapshot = (try? currentValues()) ?? []
+            self.lastUndoValues = []
+            let initial = (try? currentValues()) ?? []
+            self.snapshot = initial
+            self.lastUndoValues = Array(initial.prefix(persistedAttributes.count))
         }
 
         var persistedAttributes: [AnyAttribute] {
             schema.attributes.filter { !$0.isEphemeral }
         }
 
+        func currentScalarValues() throws -> [SQLValue] {
+            try persistedAttributes.map { try $0.read(model) }
+        }
+
         func currentValues() throws -> [SQLValue] {
-            try persistedAttributes.map { try $0.read(model) } +
+            try currentScalarValues() +
             schema.relationships.filter { !$0.isToMany }.map { relationship in
                 if let related = relationship.readRelated(model).first,
                    let pk = context?.rowID(for: related) {
@@ -91,15 +101,40 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             }
         }
 
+        func currentManyToManySnapshot() -> [String: [Int64]] {
+            var map: [String: [Int64]] = [:]
+            for rel in schema.relationships where rel.isManyToMany {
+                let pks = rel.readRelated(model).map { related -> Int64 in
+                    context?.rowID(for: related) ?? -Int64(abs(ObjectIdentifier(related).hashValue))
+                }
+                map[rel.name] = pks
+            }
+            return map
+        }
+
+        var hasManyToManyChanges: Bool {
+            let m2m = schema.relationships.filter(\.isManyToMany)
+            guard !m2m.isEmpty else { return false }
+            let current = currentManyToManySnapshot()
+            for rel in m2m {
+                if (current[rel.name] ?? []) != (manyToManySnapshot[rel.name] ?? []) {
+                    return true
+                }
+            }
+            return false
+        }
+
         var isInserted: Bool { row == nil && !deleted }
         var isUpdated: Bool {
             guard row != nil, !deleted else { return false }
+            if hasManyToManyChanges { return true }
             guard let current = try? currentValues() else { return true }
             return current != snapshot
         }
 
         var needsSave: Bool {
             if row == nil || deleted { return true }
+            if hasManyToManyChanges { return true }
             guard let current = try? currentValues() else { return true }
             return current != snapshot
         }
@@ -203,10 +238,13 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         byRow[table, default: [:]][pk] = entry
         live[table, default: []].append(model)
         try hydrateRelationships(for: entry)
-        entry.snapshot = (try? entry.currentValues()) ?? []
+        let hydratedValues = (try? entry.currentValues()) ?? []
+        entry.snapshot = hydratedValues
+        entry.lastUndoValues = Array(hydratedValues.prefix(entry.persistedAttributes.count))
         entry.relationshipSnapshot = Dictionary(uniqueKeysWithValues: schema.relationships.map {
             ($0.name, $0.readRelated(model).map(ObjectIdentifier.init))
         })
+        entry.manyToManySnapshot = entry.currentManyToManySnapshot()
         watch(entry)
         return model
     }
@@ -245,6 +283,23 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         }
 
         for relationship in entry.schema.relationships where relationship.isToMany {
+            if let jt = relationship.joinTable, let destination = container.schemasByTable[relationship.destinationTable] {
+                let sql = "SELECT \(quoted(jt.targetColumn)) FROM \(quoted(jt.tableName)) WHERE \(quoted(jt.ownerColumn)) = ? ORDER BY rowid"
+                var related: [AnyObject] = []
+                for row in try database.run(sql, [.integer(entry.row ?? 0)]) {
+                    guard case .integer(let targetPK) = row.first else { continue }
+                    if let existing = byRow[destination.tableName]?[targetPK] {
+                        related.append(existing.model)
+                    } else {
+                        let destSQL = "SELECT \(columnList(destination)) FROM \(quoted(destination.tableName)) WHERE _pk = ?"
+                        if let destRow = try database.run(destSQL, [.integer(targetPK)]).first {
+                            related.append(try materialize(destination, row: destRow, pk: targetPK))
+                        }
+                    }
+                }
+                relationship.writeRelated(model, related)
+                continue
+            }
             guard let inverseName = relationship.inverseName,
                   let destination = container.schemasByTable[relationship.destinationTable],
                   let inverse = destination.relationships.first(where: { $0.name == inverseName }),
@@ -316,11 +371,62 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         bump()
     }
 
-    // MARK: - Observation
+    // MARK: - Observation & Undo
+
+    private func registerUndoAction(_ action: @escaping () -> Void) {
+        guard let undoManager else { return }
+        #if canImport(Darwin)
+        undoManager.registerUndo(withTarget: self) { _ in action() }
+        #else
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                undoManager.registerUndo(withTarget: self) { _ in action() }
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let um = self.undoManager else { return }
+                MainActor.assumeIsolated {
+                    um.registerUndo(withTarget: self) { _ in action() }
+                }
+            }
+        }
+        #endif
+    }
+
+    private func recordPropertyUndoIfNeeded(_ entry: Entry) {
+        guard undoManager != nil, !isApplyingUndo, !entry.deleted else { return }
+        guard let current = try? entry.currentScalarValues(), current != entry.lastUndoValues else { return }
+        let previous = entry.lastUndoValues
+        entry.lastUndoValues = current
+        registerUndoAction { [weak self, weak entry] in
+            guard let self, let entry else { return }
+            self.applyUndoScalarSnapshot(previous, to: entry)
+        }
+    }
+
+    private func applyUndoScalarSnapshot(_ values: [SQLValue], to entry: Entry) {
+        let currentBefore = (try? entry.currentScalarValues()) ?? entry.lastUndoValues
+        isApplyingUndo = true
+        for (attribute, value) in zip(entry.persistedAttributes, values) {
+            try? attribute.write(entry.model, value)
+        }
+        entry.lastUndoValues = values
+        isApplyingUndo = false
+        registerUndoAction { [weak self, weak entry] in
+            guard let self, let entry else { return }
+            self.applyUndoScalarSnapshot(currentBefore, to: entry)
+        }
+        bump()
+    }
 
     private func watch(_ entry: Entry) {
         let id = ObjectIdentifier(entry.model)
-        withObservationTracking { _ = try? entry.currentValues() } onChange: { [weak self] in
+        withObservationTracking {
+            _ = try? entry.currentValues()
+            for rel in entry.schema.relationships where rel.isManyToMany {
+                _ = rel.readRelated(entry.model)
+            }
+        } onChange: { [weak self] in
             if Thread.isMainThread { self?.modelWillChange(id) }
             else { DispatchQueue.main.async { [weak self] in self?.modelWillChange(id) } }
         }
@@ -349,6 +455,7 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             edited.removeAll()
             for id in ids {
                 if let entry = entries[id] {
+                    recordPropertyUndoIfNeeded(entry)
                     watch(entry)
                 }
             }
@@ -384,11 +491,17 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             live[T.tableName, default: []].append(model)
             var snapshot: [String: [ObjectIdentifier]] = [:]
             for relationship in schema.relationships {
-                snapshot[relationship.name] = relationship.readRelated(model).map(ObjectIdentifier.init)
+                snapshot[relationship.name] = []
             }
             entry.relationshipSnapshot = snapshot
-            entry.snapshot = (try? entry.currentValues()) ?? []
+            let vals = (try? entry.currentValues()) ?? []
+            entry.snapshot = vals
+            entry.lastUndoValues = Array(vals.prefix(entry.persistedAttributes.count))
+            entry.manyToManySnapshot = [:]
             watch(entry)
+        }
+        registerUndoAction { [weak self, model] in
+            self?.delete(model)
         }
         changed()
     }
@@ -403,6 +516,9 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             entries[id] = nil
         } else {
             entry.deleted = true
+        }
+        registerUndoAction { [weak self, model] in
+            self?.insert(model)
         }
         changed()
     }
@@ -456,6 +572,7 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             (ObjectIdentifier(entry.model), (entry, entry.schema.relationships.map { ($0, $0.readRelated(entry.model)) }))
         })
         do {
+            for entry in entries.values { recordPropertyUndoIfNeeded(entry) }
             syncRelationshipChanges()
             let dirtyEntries = entries.values.filter(\.needsSave)
             let anyChanges = !dirtyEntries.isEmpty
@@ -464,6 +581,7 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             var updatedEntries: [Entry] = []
             var deletedIDs: [PersistentIdentifier] = []
             var changedTables = Set<String>()
+            var updatedColumnsByID: [ObjectIdentifier: [String]] = [:]
 
             if anyChanges {
                 for e in dirtyEntries {
@@ -474,6 +592,13 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                         insertedEntries.append(e)
                     } else {
                         updatedEntries.append(e)
+                        let currentVals = (try? e.currentValues()) ?? []
+                        let attrs = e.persistedAttributes
+                        var cols: [String] = []
+                        for i in 0..<min(attrs.count, min(currentVals.count, e.snapshot.count)) {
+                            if currentVals[i] != e.snapshot[i] { cols.append(attrs[i].name) }
+                        }
+                        updatedColumnsByID[ObjectIdentifier(e.model)] = cols
                     }
                 }
                 let willInfo: [AnyHashable: Any] = [
@@ -485,6 +610,8 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
             }
 
             try database.transaction {
+                var historyRecords: [PendingHistoryChangeRecord] = []
+
                 // Apply delete rules for models marked as deleted.
                 var pendingDeletions: [Entry] = entries.values.filter(\.deleted)
                 var processedDeletions = Set<ObjectIdentifier>()
@@ -540,7 +667,25 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                     }
                     if entry.deleted {
                         if let row = entry.row {
+                            // Capture tombstone for attributes marked .preserveValueOnDeletion.
+                            var tombstone: [TombstoneEntry] = []
+                            for attr in entry.persistedAttributes where attr.preservesValueOnDeletion {
+                                if let val = try? attr.read(entry.model) {
+                                    tombstone.append(TombstoneEntry(column: attr.name, value: val))
+                                }
+                            }
+                            for rel in entry.schema.relationships {
+                                if let jt = rel.joinTable, rel.deleteRule != .noAction {
+                                    try database.execute(
+                                        "DELETE FROM \(quoted(jt.tableName)) WHERE \(quoted(jt.ownerColumn)) = ?",
+                                        [.integer(row)]
+                                    )
+                                }
+                            }
                             try database.execute("DELETE FROM \(quoted(entry.table)) WHERE _pk = ?", [.integer(row)])
+                            historyRecords.append(PendingHistoryChangeRecord(
+                                kind: .delete, entity: entry.table, rowPK: row, updatedColumns: [], tombstone: tombstone
+                            ))
                         }
                         if shouldDetectCycle { visiting.remove(id) }
                         persisted.insert(id)
@@ -563,6 +708,13 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                             let set = columns.map { "\(quoted($0)) = ?" }.joined(separator: ", ")
                             try database.execute("UPDATE \(table) SET \(set) WHERE _pk = ?", values + [.integer(row)])
                         }
+                        historyRecords.append(PendingHistoryChangeRecord(
+                            kind: .update,
+                            entity: entry.table,
+                            rowPK: row,
+                            updatedColumns: updatedColumnsByID[id] ?? [],
+                            tombstone: []
+                        ))
                     } else {
                         if columns.isEmpty {
                             try database.execute("INSERT INTO \(table) DEFAULT VALUES")
@@ -571,8 +723,12 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                             let marks = Array(repeating: "?", count: columns.count).joined(separator: ", ")
                             try database.execute("INSERT INTO \(table) (\(names)) VALUES (\(marks))", values)
                         }
-                        entry.row = database.lastInsertRowID
-                        byRow[entry.table, default: [:]][entry.row!] = entry
+                        let newRow = database.lastInsertRowID
+                        entry.row = newRow
+                        byRow[entry.table, default: [:]][newRow] = entry
+                        historyRecords.append(PendingHistoryChangeRecord(
+                            kind: .insert, entity: entry.table, rowPK: newRow, updatedColumns: [], tombstone: []
+                        ))
                     }
                     if shouldDetectCycle { visiting.remove(id) }
                     persisted.insert(id)
@@ -585,6 +741,70 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                     for entry in batch {
                         try persist(entry)
                         progress = true
+                    }
+                }
+
+                // Persist many-to-many join table links now that every live model has a row PK.
+                // Write each canonical pivot table from its "a_pk" owner side so symmetric sides never collide.
+                for entry in entries.values where !entry.deleted {
+                    guard let ownerPK = entry.row else { continue }
+                    let currentM2M = entry.currentManyToManySnapshot()
+                    for rel in entry.schema.relationships {
+                        guard let jt = rel.joinTable, jt.ownerColumn == "a_pk" else { continue }
+                        let currentTargets = currentM2M[rel.name] ?? []
+                        let savedTargets = entry.manyToManySnapshot[rel.name] ?? []
+                        if currentTargets != savedTargets || persisted.contains(ObjectIdentifier(entry.model)) {
+                            let tbl = quoted(jt.tableName)
+                            let ownerCol = quoted(jt.ownerColumn)
+                            let targetCol = quoted(jt.targetColumn)
+                            try database.execute("DELETE FROM \(tbl) WHERE \(ownerCol) = ?", [.integer(ownerPK)])
+                            for related in rel.readRelated(entry.model) {
+                                if let targetPK = entries[ObjectIdentifier(related)]?.row,
+                                   entries[ObjectIdentifier(related)]?.deleted != true {
+                                    try database.execute(
+                                        "INSERT OR IGNORE INTO \(tbl) (\(ownerCol), \(targetCol)) VALUES (?, ?)",
+                                        [.integer(ownerPK), .integer(targetPK)]
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Persist History transaction & change rows if any changes were committed.
+                if !historyRecords.isEmpty, let container {
+                    let now = Date().timeIntervalSince1970
+                    let storeID = container.storeIdentifier
+                    let bundleID = Bundle.main.bundleIdentifier ?? ""
+                    let processID = ProcessInfo.processInfo.processName
+                    try database.execute(
+                        "INSERT INTO \"_atomic_history_tx\" (\"timestamp\", \"store_id\", \"author\", \"bundle_id\", \"process_id\") VALUES (?, ?, ?, ?, ?)",
+                        [
+                            .real(now),
+                            .text(storeID),
+                            author.map(SQLValue.text) ?? .null,
+                            .text(bundleID),
+                            .text(processID),
+                        ]
+                    )
+                    let txID = database.lastInsertRowID
+                    let encoder = JSONEncoder()
+                    for rec in historyRecords {
+                        let colsText = rec.updatedColumns.isEmpty ? SQLValue.null : SQLValue.text(rec.updatedColumns.joined(separator: ","))
+                        let tombBlob: SQLValue = rec.tombstone.isEmpty
+                            ? .null
+                            : ((try? encoder.encode(rec.tombstone)).map(SQLValue.blob) ?? .null)
+                        try database.execute(
+                            "INSERT INTO \"_atomic_history_change\" (\"tx_id\", \"kind\", \"entity\", \"row_pk\", \"updated_cols\", \"tombstone_json\") VALUES (?, ?, ?, ?, ?, ?)",
+                            [
+                                .integer(txID),
+                                .text(rec.kind.rawValue),
+                                .text(rec.entity),
+                                .integer(rec.rowPK),
+                                colsText,
+                                tombBlob,
+                            ]
+                        )
                     }
                 }
             }
@@ -603,12 +823,15 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                             PersistentIdentifier(entityName: entry.table, rawValue: row), to: entry.model
                         )
                     }
-                    entry.snapshot = try entry.currentValues()
+                    let vals = try entry.currentValues()
+                    entry.snapshot = vals
+                    entry.lastUndoValues = Array(vals.prefix(entry.persistedAttributes.count))
                     var snapshot: [String: [ObjectIdentifier]] = [:]
                     for relationship in entry.schema.relationships {
                         snapshot[relationship.name] = relationship.readRelated(entry.model).map(ObjectIdentifier.init)
                     }
                     entry.relationshipSnapshot = snapshot
+                    entry.manyToManySnapshot = entry.currentManyToManySnapshot()
                 }
             }
             reconcileAllRelationships()
@@ -687,7 +910,13 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                 relationship.writeRelated(entry.model, related.map { [$0] } ?? [])
             }
             for relationship in entry.schema.relationships where relationship.isToMany {
-                if let inverseName = relationship.inverseName,
+                if relationship.isManyToMany {
+                    let savedPKs = entry.manyToManySnapshot[relationship.name] ?? []
+                    let restored: [AnyObject] = savedPKs.compactMap { pk in
+                        byRow[relationship.destinationTable]?[pk]?.model
+                    }
+                    relationship.writeRelated(entry.model, restored)
+                } else if let inverseName = relationship.inverseName,
                    let container,
                    let destSchema = container.schemasByTable[relationship.destinationTable],
                    let inverse = destSchema.relationships.first(where: { $0.name == inverseName }) {
@@ -702,7 +931,9 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
                 snapshot[relationship.name] = relationship.readRelated(entry.model).map(ObjectIdentifier.init)
             }
             entry.relationshipSnapshot = snapshot
-            entry.snapshot = (try? entry.currentValues()) ?? []
+            let vals = (try? entry.currentValues()) ?? []
+            entry.snapshot = vals
+            entry.lastUndoValues = Array(vals.prefix(entry.persistedAttributes.count))
             watch(entry)
         }
         reconcileAllRelationships()
@@ -976,6 +1207,99 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         return (live[T.tableName] ?? []).compactMap { $0 as? T }
     }
 
+    // MARK: - History API (Native SwiftData macOS 15)
+
+    public func fetchHistory<T: HistoryTransaction>(_ descriptor: HistoryDescriptor<T>) throws -> [T] {
+        guard T.self == DefaultHistoryTransaction.self else { return [] }
+        guard let container else { return [] }
+        let txRows = try database.run(
+            "SELECT \"_tx\", \"timestamp\", \"store_id\", \"author\", \"bundle_id\", \"process_id\" FROM \"_atomic_history_tx\" ORDER BY \"_tx\" ASC"
+        )
+        let decoder = JSONDecoder()
+        var transactions: [DefaultHistoryTransaction] = []
+        for txRow in txRows {
+            guard txRow.count >= 6,
+                  case .integer(let txID) = txRow[0],
+                  case .real(let ts) = txRow[1],
+                  case .text(let storeID) = txRow[2],
+                  case .text(let bundleID) = txRow[4],
+                  case .text(let processID) = txRow[5] else { continue }
+            let authorStr: String? = {
+                if case .text(let s) = txRow[3] { return s }
+                return nil
+            }()
+            let changeRows = try database.run(
+                "SELECT \"_cid\", \"kind\", \"entity\", \"row_pk\", \"updated_cols\", \"tombstone_json\" FROM \"_atomic_history_change\" WHERE \"tx_id\" = ? ORDER BY \"_cid\" ASC",
+                [.integer(txID)]
+            )
+            var changes: [HistoryChange] = []
+            for cr in changeRows {
+                guard cr.count >= 6,
+                      case .integer(let cid) = cr[0],
+                      case .text(let kind) = cr[1],
+                      case .text(let entity) = cr[2],
+                      case .integer(let rowPK) = cr[3],
+                      let schema = container.schemasByTable[entity] else { continue }
+                let pid = PersistentIdentifier(entityName: entity, rawValue: rowPK, storeIdentifier: storeID)
+                switch kind {
+                case "insert":
+                    changes.append(schema.makeHistoryInsert(cid, txID, pid))
+                case "update":
+                    let cols: [String] = {
+                        if case .text(let s) = cr[4], !s.isEmpty { return s.split(separator: ",").map(String.init) }
+                        return []
+                    }()
+                    changes.append(schema.makeHistoryUpdate(cid, txID, pid, cols))
+                case "delete":
+                    let entries: [TombstoneEntry] = {
+                        if case .blob(let data) = cr[5], let decoded = try? decoder.decode([TombstoneEntry].self, from: data) {
+                            return decoded
+                        }
+                        return []
+                    }()
+                    changes.append(schema.makeHistoryDelete(cid, txID, pid, entries))
+                default:
+                    break
+                }
+            }
+            let tx = DefaultHistoryTransaction(
+                timestamp: Date(timeIntervalSince1970: ts),
+                changes: changes,
+                token: DefaultHistoryToken(storeIdentifier: storeID, transactionID: txID),
+                transactionIdentifier: txID,
+                storeIdentifier: storeID,
+                bundleIdentifier: bundleID,
+                processIdentifier: processID,
+                author: authorStr
+            )
+            transactions.append(tx)
+        }
+
+        var typed = transactions.compactMap { $0 as? T }
+        if let predicate = descriptor.predicate {
+            typed = try typed.filter { try predicate.evaluate($0) }
+        }
+        if !descriptor.sortBy.isEmpty {
+            typed.sort { descriptor.sortBy.inOrder($0, $1) }
+        }
+        if descriptor.fetchLimit > 0 && typed.count > Int(descriptor.fetchLimit) {
+            typed = Array(typed.prefix(Int(descriptor.fetchLimit)))
+        }
+        return typed
+    }
+
+    public func deleteHistory<T: HistoryTransaction>(_ descriptor: HistoryDescriptor<T>) throws {
+        let matching = try fetchHistory(descriptor)
+        let ids: [Int64] = matching.compactMap { ($0 as? DefaultHistoryTransaction)?.transactionIdentifier }
+        guard !ids.isEmpty else { return }
+        try database.transaction {
+            for txID in ids {
+                try database.execute("DELETE FROM \"_atomic_history_change\" WHERE \"tx_id\" = ?", [.integer(txID)])
+                try database.execute("DELETE FROM \"_atomic_history_tx\" WHERE \"_tx\" = ?", [.integer(txID)])
+            }
+        }
+    }
+
     // MARK: - Relationship Helpers
 
     private func entryColumns(_ entry: Entry) -> [String] {
@@ -996,29 +1320,48 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
 
     private func syncRelationshipChanges() {
         guard let container else { return }
+        // 1. To-many (1:N and M:N) edits -> propagate to inverse side.
         for schema in container.schemas {
             for model in (live[schema.tableName] ?? []) {
                 guard let entry = entries[ObjectIdentifier(model)] else { continue }
                 for relationship in schema.relationships where relationship.isToMany {
                     guard let inverseName = relationship.inverseName,
                           let destSchema = container.schemasByTable[relationship.destinationTable],
-                          let inverse = destSchema.relationships.first(where: { $0.name == inverseName }),
-                          !inverse.isToMany else { continue }
-                    let currentIds = Set(relationship.readRelated(model).map(ObjectIdentifier.init))
+                          let inverse = destSchema.relationships.first(where: { $0.name == inverseName }) else { continue }
+                    let current = relationship.readRelated(model)
+                    let currentIds = Set(current.map(ObjectIdentifier.init))
                     let previousIds = Set(entry.relationshipSnapshot[relationship.name] ?? [])
-                    for related in relationship.readRelated(model) where !previousIds.contains(ObjectIdentifier(related)) {
-                        inverse.writeRelated(related, [model])
-                    }
-                    for id in previousIds where !currentIds.contains(id) {
-                        if let relatedEntry = entries[id] {
-                            if inverse.readRelated(relatedEntry.model).first === model {
-                                inverse.writeRelated(relatedEntry.model, [])
+                    if !inverse.isToMany {
+                        for related in current where !previousIds.contains(ObjectIdentifier(related)) {
+                            inverse.writeRelated(related, [model])
+                        }
+                        for id in previousIds where !currentIds.contains(id) {
+                            if let relatedEntry = entries[id] {
+                                if inverse.readRelated(relatedEntry.model).first === model {
+                                    inverse.writeRelated(relatedEntry.model, [])
+                                }
+                            }
+                        }
+                    } else if currentIds != previousIds {
+                        // Many-to-many sync: keep inverse to-many collection symmetric.
+                        for related in current where !previousIds.contains(ObjectIdentifier(related)) {
+                            var coll = inverse.readRelated(related)
+                            if !coll.contains(where: { $0 === model }) {
+                                coll.append(model)
+                                inverse.writeRelated(related, coll)
+                            }
+                        }
+                        for id in previousIds where !currentIds.contains(id) {
+                            if let relatedEntry = entries[id] {
+                                let filtered = inverse.readRelated(relatedEntry.model).filter { $0 !== model }
+                                inverse.writeRelated(relatedEntry.model, filtered)
                             }
                         }
                     }
                 }
             }
         }
+        // 2. To-one edits -> propagate to inverse to-many.
         for schema in container.schemas {
             for model in (live[schema.tableName] ?? []) {
                 guard let entry = entries[ObjectIdentifier(model)] else { continue }
@@ -1061,10 +1404,11 @@ public final class ModelContext: Observable, Equatable, @unchecked Sendable {
         guard let container else { return }
         for schema in container.schemas {
             for model in (live[schema.tableName] ?? []) {
-                for relationship in schema.relationships where relationship.isToMany {
+                for relationship in schema.relationships where relationship.isToMany && !relationship.isManyToMany {
                     if let inverseName = relationship.inverseName,
                        let destSchema = container.schemasByTable[relationship.destinationTable],
-                       let inverse = destSchema.relationships.first(where: { $0.name == inverseName }) {
+                       let inverse = destSchema.relationships.first(where: { $0.name == inverseName }),
+                       !inverse.isToMany {
                         let related = (live[relationship.destinationTable] ?? []).filter { inverse.readRelated($0).first === model }
                         relationship.writeRelated(model, related)
                     }

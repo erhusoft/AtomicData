@@ -138,6 +138,7 @@ public final class ModelContainer: @unchecked Sendable {
     public let configurations: Set<ModelConfiguration>
     public let configuration: ModelConfiguration
     public let migrationPlan: (any SchemaMigrationPlan.Type)?
+    var storeIdentifier: String { configuration.id }
 
     private let schemasByType: [ObjectIdentifier: ModelSchema]
     let schemasByTable: [String: ModelSchema]
@@ -213,9 +214,17 @@ public final class ModelContainer: @unchecked Sendable {
             }
             if let migrationPlan {
                 try Self.apply(migrationPlan, database: database, primaryConfig: primaryConfig)
+                try database.transaction {
+                    try Self.prepareHistoryTables(database: database)
+                    for s in resolvedSchemas { try Self.prepareJoinTables(s, database: database) }
+                }
             } else {
                 try database.transaction {
-                    for s in resolvedSchemas { try Self.prepareTable(s, database: database) }
+                    try Self.prepareHistoryTables(database: database)
+                    for s in resolvedSchemas {
+                        try Self.prepareTable(s, database: database)
+                        try Self.prepareJoinTables(s, database: database)
+                    }
                 }
             }
         } catch {
@@ -269,7 +278,13 @@ public final class ModelContainer: @unchecked Sendable {
     /// Deletes all rows across all registered model tables and clears active contexts.
     public func deleteAllData() {
         _ = try? database.transaction {
+            var clearedPivots = Set<String>()
             for s in schemas {
+                for rel in s.relationships {
+                    if let jt = rel.joinTable, clearedPivots.insert(jt.tableName).inserted {
+                        try database.execute("DELETE FROM \(quoted(jt.tableName))")
+                    }
+                }
                 try database.execute("DELETE FROM \(quoted(s.tableName))")
             }
         }
@@ -361,12 +376,20 @@ public final class ModelContainer: @unchecked Sendable {
                         rel.inverseName = explicitBack.name
                     } else {
                         // 2. Otherwise, if `dest` has a unique complementary relationship pointing back to `s`, infer it.
-                        let candidates = dest.relationships.filter {
+                        // Prefer 1:N candidates first; if none, allow M:N candidate.
+                        let nonM2M = dest.relationships.filter {
                             $0.destinationTable == s.tableName && ($0.inverseName == nil || $0.inverseName == rel.name)
                                 && !(rel.isToMany && $0.isToMany)
                         }
-                        if candidates.count == 1 {
-                            rel.inverseName = candidates[0].name
+                        if nonM2M.count == 1 {
+                            rel.inverseName = nonM2M[0].name
+                        } else if nonM2M.isEmpty {
+                            let allBack = dest.relationships.filter {
+                                $0.destinationTable == s.tableName && ($0.inverseName == nil || $0.inverseName == rel.name)
+                            }
+                            if allBack.count == 1 {
+                                rel.inverseName = allBack[0].name
+                            }
                         }
                     }
                 }
@@ -378,9 +401,11 @@ public final class ModelContainer: @unchecked Sendable {
             byTable[updated.tableName] = updated
         }
 
-        // Pass 2: Validate all relationships and inverses.
+        // Pass 2: Validate all relationships and assign canonical join tables for M:N pairs.
+        var finalizedSchemas: [ModelSchema] = []
         for s in inferredSchemas {
-            for rel in s.relationships {
+            var finalRels: [AnyRelationship] = []
+            for var rel in s.relationships {
                 guard let dest = byTable[rel.destinationTable] else {
                     throw ModelContainerError.invalidSchema(
                         "Relationship \(s.tableName).\(rel.name) points to unregistered model \(rel.destinationTable)"
@@ -398,18 +423,39 @@ public final class ModelContainer: @unchecked Sendable {
                         )
                     }
                     if rel.isToMany && inverse.isToMany {
-                        throw ModelContainerError.invalidSchema(
-                            "Many-to-many relationships are not supported in v1 (\(s.tableName).\(rel.name))"
-                        )
+                        let leftKey = "\(s.tableName)_\(rel.name)"
+                        let rightKey = "\(dest.tableName)_\(inverse.name)"
+                        if leftKey <= rightKey {
+                            rel.joinTable = ManyToManyJoinTable(
+                                tableName: "_atomic_m2m_\(leftKey)_\(rightKey)",
+                                ownerColumn: "a_pk",
+                                targetColumn: "b_pk"
+                            )
+                        } else {
+                            rel.joinTable = ManyToManyJoinTable(
+                                tableName: "_atomic_m2m_\(rightKey)_\(leftKey)",
+                                ownerColumn: "b_pk",
+                                targetColumn: "a_pk"
+                            )
+                        }
                     }
                 } else if rel.isToMany {
-                    throw ModelContainerError.invalidSchema(
-                        "To-many relationship \(s.tableName).\(rel.name) requires an inverse"
+                    // Standalone unidirectional to-many: give it its own join table so it works seamlessly like native SwiftData.
+                    let key = "\(s.tableName)_\(rel.name)_\(dest.tableName)"
+                    rel.joinTable = ManyToManyJoinTable(
+                        tableName: "_atomic_m2m_\(key)",
+                        ownerColumn: "a_pk",
+                        targetColumn: "b_pk"
                     )
                 }
+                finalRels.append(rel)
             }
+            let finalized = s.withRelationships(finalRels)
+            finalizedSchemas.append(finalized)
+            byType[finalized.modelIdentifier] = finalized
+            byTable[finalized.tableName] = finalized
         }
-        return (inferredSchemas, byType, byTable)
+        return (finalizedSchemas, byType, byTable)
     }
 
     // MARK: - SQLite DDL
@@ -483,6 +529,45 @@ public final class ModelContainer: @unchecked Sendable {
             let index = quoted("_atomic_cindex_\(schema.tableName)_\(i)_\(group.joined(separator: "_"))")
             try database.execute("CREATE INDEX IF NOT EXISTS \(index) ON \(quoted(schema.tableName)) (\(cols))")
         }
+    }
+
+    static func prepareJoinTables(_ schema: ModelSchema, database: SQLiteDatabase) throws {
+        for rel in schema.relationships {
+            guard let jt = rel.joinTable else { continue }
+            let tbl = quoted(jt.tableName)
+            try database.execute(
+                "CREATE TABLE IF NOT EXISTS \(tbl) (\"a_pk\" INTEGER NOT NULL, \"b_pk\" INTEGER NOT NULL, PRIMARY KEY (\"a_pk\", \"b_pk\"))"
+            )
+            let revIndex = quoted("_idx_\(jt.tableName)_b")
+            try database.execute("CREATE INDEX IF NOT EXISTS \(revIndex) ON \(tbl) (\"b_pk\")")
+        }
+    }
+
+    static func prepareHistoryTables(database: SQLiteDatabase) throws {
+        try database.execute("""
+            CREATE TABLE IF NOT EXISTS "_atomic_history_tx" (
+                "_tx" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "timestamp" REAL NOT NULL,
+                "store_id" TEXT NOT NULL,
+                "author" TEXT,
+                "bundle_id" TEXT NOT NULL,
+                "process_id" TEXT NOT NULL
+            )
+            """)
+        try database.execute("""
+            CREATE TABLE IF NOT EXISTS "_atomic_history_change" (
+                "_cid" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "tx_id" INTEGER NOT NULL,
+                "kind" TEXT NOT NULL,
+                "entity" TEXT NOT NULL,
+                "row_pk" INTEGER NOT NULL,
+                "updated_cols" TEXT,
+                "tombstone_json" BLOB
+            )
+            """)
+        try database.execute("""
+            CREATE INDEX IF NOT EXISTS "_idx_atomic_history_change_tx" ON "_atomic_history_change" ("tx_id")
+            """)
     }
 
     // MARK: - Native SchemaMigrationPlan Execution

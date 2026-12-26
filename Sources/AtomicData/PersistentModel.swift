@@ -91,6 +91,9 @@ public struct ModelSchema: @unchecked Sendable {
     let uniqueConstraints: [[String]]
     let compositeIndices: [[String]]
     let makeModel: () -> AnyObject
+    let makeHistoryInsert: (Int64, Int64, PersistentIdentifier) -> HistoryChange
+    let makeHistoryUpdate: (Int64, Int64, PersistentIdentifier, [String]) -> HistoryChange
+    let makeHistoryDelete: (Int64, Int64, PersistentIdentifier, [TombstoneEntry]) -> HistoryChange
 
     /// Column name for each stored scalar property, keyed by its key path. Used to turn predicates and sorts into SQL.
     var columnsByKeyPath: [AnyKeyPath: String] {
@@ -100,11 +103,53 @@ public struct ModelSchema: @unchecked Sendable {
     public init<Model: PersistentModel>(_ modelType: Model.Type) {
         tableName = Model.tableName
         modelIdentifier = ObjectIdentifier(modelType)
-        attributes = Model.schema.map(AnyAttribute.init)
+        let typedAttributes = Model.schema
+        let anyAttributes = typedAttributes.map(AnyAttribute.init)
+        attributes = anyAttributes
         relationships = Model.relationships.map(AnyRelationship.init)
         uniqueConstraints = Model.uniqueConstraints
         compositeIndices = Model.compositeIndices
         makeModel = { Model(_atomicEmpty: ()) }
+
+        makeHistoryInsert = { changeID, txID, pid in
+            .insert(DefaultHistoryInsert<Model>(
+                changeIdentifier: changeID,
+                transactionIdentifier: txID,
+                changedPersistentIdentifier: pid
+            ))
+        }
+        makeHistoryUpdate = { changeID, txID, pid, colNames in
+            let colSet = Set(colNames)
+            let updatedPaths: [any PartialKeyPath<Model> & Sendable] = anyAttributes.compactMap { attr in
+                guard colSet.contains(attr.name), let kp = attr.keyPath as? PartialKeyPath<Model> else { return nil }
+                return kp
+            }
+            return .update(DefaultHistoryUpdate<Model>(
+                changeIdentifier: changeID,
+                transactionIdentifier: txID,
+                changedPersistentIdentifier: pid,
+                updatedAttributes: updatedPaths
+            ))
+        }
+        makeHistoryDelete = { changeID, txID, pid, entries in
+            var dict: [AnyKeyPath: Any] = [:]
+            if !entries.isEmpty {
+                let scratch = Model(_atomicEmpty: ())
+                for entry in entries {
+                    if let attr = anyAttributes.first(where: { $0.name == entry.column }),
+                       let kp = attr.keyPath as? PartialKeyPath<Model> {
+                        try? attr.write(scratch, entry.sqlValue)
+                        dict[kp] = scratch[keyPath: kp]
+                    }
+                }
+            }
+            return .delete(DefaultHistoryDelete<Model>(
+                changeIdentifier: changeID,
+                transactionIdentifier: txID,
+                changedPersistentIdentifier: pid,
+                tombstone: HistoryTombstone<Model>(values: dict)
+            ))
+        }
     }
 
     func withRelationships(_ updated: [AnyRelationship]) -> ModelSchema {
@@ -115,7 +160,10 @@ public struct ModelSchema: @unchecked Sendable {
             relationships: updated,
             uniqueConstraints: uniqueConstraints,
             compositeIndices: compositeIndices,
-            makeModel: makeModel
+            makeModel: makeModel,
+            makeHistoryInsert: makeHistoryInsert,
+            makeHistoryUpdate: makeHistoryUpdate,
+            makeHistoryDelete: makeHistoryDelete
         )
     }
 
@@ -126,7 +174,10 @@ public struct ModelSchema: @unchecked Sendable {
         relationships: [AnyRelationship],
         uniqueConstraints: [[String]],
         compositeIndices: [[String]],
-        makeModel: @escaping () -> AnyObject
+        makeModel: @escaping () -> AnyObject,
+        makeHistoryInsert: @escaping (Int64, Int64, PersistentIdentifier) -> HistoryChange,
+        makeHistoryUpdate: @escaping (Int64, Int64, PersistentIdentifier, [String]) -> HistoryChange,
+        makeHistoryDelete: @escaping (Int64, Int64, PersistentIdentifier, [TombstoneEntry]) -> HistoryChange
     ) {
         self.tableName = tableName
         self.modelIdentifier = modelIdentifier
@@ -135,6 +186,9 @@ public struct ModelSchema: @unchecked Sendable {
         self.uniqueConstraints = uniqueConstraints
         self.compositeIndices = compositeIndices
         self.makeModel = makeModel
+        self.makeHistoryInsert = makeHistoryInsert
+        self.makeHistoryUpdate = makeHistoryUpdate
+        self.makeHistoryDelete = makeHistoryDelete
     }
 }
 
@@ -759,6 +813,7 @@ struct AnyAttribute {
     let isUnique: Bool
     let isIndexed: Bool
     let isEphemeral: Bool
+    let preservesValueOnDeletion: Bool
     let originalName: String?
     let hashModifier: String?
     let options: [Schema.Attribute.Option]
@@ -775,6 +830,7 @@ struct AnyAttribute {
         isUnique = attribute.isUnique
         isIndexed = attribute.isIndexed
         isEphemeral = attribute.isEphemeral
+        preservesValueOnDeletion = attribute.options.contains(.preserveValueOnDeletion)
         originalName = attribute.originalName
         hashModifier = attribute.hashModifier
         options = attribute.options
@@ -1125,6 +1181,12 @@ public struct RelationshipAttribute<Owner: PersistentModel>: @unchecked Sendable
     }
 }
 
+struct ManyToManyJoinTable: Hashable, Sendable {
+    let tableName: String
+    let ownerColumn: String
+    let targetColumn: String
+}
+
 struct AnyRelationship {
     let name: String
     let originalName: String?
@@ -1133,6 +1195,8 @@ struct AnyRelationship {
     let destinationBuildSchema: () -> ModelSchema
     let isToMany: Bool
     var inverseName: String?
+    var joinTable: ManyToManyJoinTable?
+    var isManyToMany: Bool { joinTable != nil }
     let deleteRule: DeleteRule
     let storageName: String?
     let minimumModelCount: Int
@@ -1149,6 +1213,7 @@ struct AnyRelationship {
         destinationBuildSchema = { destType._buildModelSchema() }
         isToMany = relationship.isToMany
         inverseName = relationship.inverseName
+        joinTable = nil
         deleteRule = relationship.deleteRule
         storageName = relationship.storageName
         minimumModelCount = relationship.minimumModelCount
