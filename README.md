@@ -1,11 +1,11 @@
 # AtomicData
 
-Capa de modelado de datos y persistencia del **Atomic SDK** para **macOS** y **Windows**.
-
-Su función es ofrecer las utilidades de estado persistente y manejo de modelos de datos que acompañan a `AtomicCore` y `AtomicUI`.
+Capa de modelado de datos y persistencia local sobre SQLite compatible con **SwiftData** del **Atomic SDK**.
 
 ## De qué se encarga
-- **Modelado de datos:** definición y administración de modelos para la capa declarativa.
-- **Persistencia:** almacenamiento y recuperación de estado local para las aplicaciones del SDK.
-- **Integración:** diseñado para trabajar junto con `AtomicCore` y `AtomicUI`.
-- **Estado:** en desarrollo inicial.
+- **Modelado y consultas:** definición de modelos, `ModelContainer`, `ModelContext` y `@Query` reactivo en vistas.
+- **Persistencia local:** almacenamiento en SQLite con transacciones y relaciones en **macOS** y **Windows**.
+
+## Dependencias
+- [AtomicCore](https://github.com/erhusoft/AtomicCore)
+- [AtomicUI](https://github.com/erhusoft/AtomicUI)
